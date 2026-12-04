@@ -1,4 +1,4 @@
-name: Node.js CI/CD
+name: Node.js Docker CI/CD
 
 on:
   push:
@@ -34,22 +34,31 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-      - name: Check EC2 deployment secrets
-        id: deploy-config
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
-          EC2_SSH_KEY_B64: ${{ secrets.EC2_SSH_KEY_B64 }}
+      - name: Generate Docker tags
+        id: meta
         run: |
-          if [[ -z "$EC2_HOST" || -z "$EC2_USER" || -z "$EC2_SSH_KEY_B64" ]]; then
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::EC2 deploy skipped. Add EC2_HOST, EC2_USER, and EC2_SSH_KEY_B64 in repository Actions secrets."
-          else
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          fi
+          echo "sha_short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "branch=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/nodeapp:${{ steps.meta.outputs.sha_short }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/nodeapp:${{ steps.meta.outputs.branch }}
 
       - name: Configure SSH key
-        if: ${{ steps.deploy-config.outputs.ready == 'true' }}
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_SSH_KEY_B64: ${{ secrets.EC2_SSH_KEY_B64 }}
@@ -57,57 +66,51 @@ jobs:
           install -d -m 700 "$HOME/.ssh"
           printf '%s' "$EC2_SSH_KEY_B64" | base64 --decode > "$HOME/.ssh/ec2-key.pem"
           chmod 600 "$HOME/.ssh/ec2-key.pem"
-          ssh-keyscan -H "$EC2_HOST" >> "$HOME/.ssh/known_hosts"
+          ssh-keyscan -T 10 -H "$EC2_HOST" >> "$HOME/.ssh/known_hosts"
 
-      - name: Create application directory on EC2
-        if: ${{ steps.deploy-config.outputs.ready == 'true' }}
+      - name: Deploy Docker image to EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGE_TAG: ${{ steps.meta.outputs.sha_short }}
         run: |
+          IMAGE_REF="${DOCKERHUB_USERNAME}/nodeapp:${IMAGE_TAG}"
+          printf -v REMOTE_IMAGE_REF '%q' "$IMAGE_REF"
           ssh -i "$HOME/.ssh/ec2-key.pem" -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            "$EC2_USER@$EC2_HOST" 'mkdir -p "$HOME/nodeapp"'
-
-      - name: Copy project to EC2
-        if: ${{ steps.deploy-config.outputs.ready == 'true' }}
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
-        run: |
-          rsync -az --exclude='.git/' --exclude='node_modules/' \
-            -e "ssh -i $HOME/.ssh/ec2-key.pem -o BatchMode=yes -o StrictHostKeyChecking=yes" \
-            ./ "$EC2_USER@$EC2_HOST:nodeapp/"
-
-      - name: Install runtime and restart application on EC2
-        if: ${{ steps.deploy-config.outputs.ready == 'true' }}
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
-        run: |
-          ssh -i "$HOME/.ssh/ec2-key.pem" -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            "$EC2_USER@$EC2_HOST" 'bash -s' <<'REMOTE'
+            "$EC2_USER@$EC2_HOST" "IMAGE_REF=$REMOTE_IMAGE_REF bash -s" <<'REMOTE'
           set -euo pipefail
 
-          if ! command -v curl >/dev/null 2>&1; then
+          if ! command -v docker >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y curl ca-certificates
+            sudo apt-get install -y docker.io
+          fi
+          sudo systemctl enable --now docker
+          sudo docker pull "$IMAGE_REF"
+
+          # Remove the Node.js process used by the previous practical exercise.
+          if command -v pm2 >/dev/null 2>&1; then
+            pm2 delete nodeapp || true
+            pm2 save || true
+            sudo npm uninstall --global pm2 || true
           fi
 
-          node_major="$(node --print 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
-          if [[ "$node_major" != "26" ]]; then
-            curl -fsSL https://deb.nodesource.com/setup_26.x -o /tmp/nodesource_setup.sh
-            sudo -E bash /tmp/nodesource_setup.sh
-            sudo apt-get install -y nodejs
-            rm -f /tmp/nodesource_setup.sh
-          fi
+          sudo docker rm -f nodeapp || true
+          sudo docker run --detach \
+            --name nodeapp \
+            --restart unless-stopped \
+            --publish 3000:3000 \
+            "$IMAGE_REF"
 
-          if ! command -v pm2 >/dev/null 2>&1; then
-            sudo npm install --global pm2
-          fi
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:3000/ >/dev/null; then
+              echo "Container health check passed."
+              exit 0
+            fi
+            sleep 2
+          done
 
-          cd "$HOME/nodeapp"
-          npm install
-          pm2 restart nodeapp --update-env || pm2 start index.js --name nodeapp --update-env
-          pm2 save
-          curl --fail --silent --show-error http://127.0.0.1:3000/ >/dev/null
+          sudo docker logs --tail 100 nodeapp
+          echo "Container did not become healthy." >&2
+          exit 1
           REMOTE
