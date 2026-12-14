@@ -1,0 +1,75 @@
+name: Q22 security checks
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Secret scan and ShellCheck
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout complete Git history
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Fail if a real .env file is present
+        shell: bash
+        run: |
+          set -euo pipefail
+          if find . -type f -name '.env' -not -path './.git/*' -print -quit | grep -q .; then
+            echo 'ERROR: .env file found in the checkout. Remove it and rotate any exposed credentials.' >&2
+            exit 1
+          fi
+          echo 'No .env file found.'
+
+      - name: Scan repository history for secrets with Gitleaks
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes shellcheck
+
+      - name: Check Bash assignment script
+        run: shellcheck q22/Yakovenko_script.sh
+
+  create-issue-on-failure:
+    name: Create Issue when checks fail
+    runs-on: ubuntu-latest
+    needs: checks
+    if: ${{ always() && needs.checks.result == 'failure' }}
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: Open a GitHub Issue with run details
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const title = `Workflow failure: Q22 checks (run ${context.runId})`;
+            const body = [
+              'The Q22 secret scan or ShellCheck job failed.',
+              '',
+              `- Workflow run: ${runUrl}`,
+              `- Commit: ${context.sha}`,
+              `- Branch/ref: ${context.ref}`,
+              '',
+              'Review the logs, fix the cause, and rerun the workflow. Do not paste credentials into this issue.'
+            ].join('\n');
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body
+            });
