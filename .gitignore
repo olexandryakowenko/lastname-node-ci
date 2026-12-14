@@ -1,0 +1,19 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Terraform local data and state (state may contain sensitive values)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+crash.log
+crash.*.log
+
+# Local process output and OS/editor files
+top_proc_*.log
+.DS_Store
+.vscode/
+
